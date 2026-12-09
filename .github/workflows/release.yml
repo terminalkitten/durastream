@@ -1,5 +1,5 @@
 # Release durastream: push a tag v<version>; the version comes from the tag
-# (hatch-vcs), nothing to bump. Builds the wheel and sdist and tests the wheel on Linux, macOS and Windows. The
+# (hatch-vcs), nothing to bump. Builds the wheel and sdist (CI tests every push). The
 # publish job then waits for a required reviewer to approve the `pypi` environment
 # (Settings > Environments); once approved it publishes to PyPI and creates the
 # GitHub release with the files attached (or publishes a drafted one).
@@ -27,32 +27,8 @@ jobs:
           name: dist
           path: dist
 
-  # install the built wheel (not the source tree) and run the test suite
-  test-wheel:
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15 # a hung test must not hold a runner for hours
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7 # for tests/
-      - uses: actions/download-artifact@v8
-        with:
-          name: dist
-          path: dist
-      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        with:
-          python-version: "3.12"
-      - run: uv venv && uv pip install pytest pytest-asyncio dist/*.whl
-      - run: uv run --no-project -p .venv python -m pytest -q tests
-
   publish:
-    needs: test-wheel
+    needs: build
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
