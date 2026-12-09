@@ -7,7 +7,7 @@ from typing import Self
 
 from .errors import DurastreamError
 from .store import Store
-from .stream import DurableStream
+from .stream import POLL_INTERVAL, DurableStream
 
 # How far a subscriber may fall behind live before it drops its buffer and reads
 # from disk instead: bounds memory per slow client, by count and by size.
@@ -142,13 +142,26 @@ class AsyncDurableStream:
     async def close(self) -> None:
         await asyncio.to_thread(self._s.close)
 
+    async def refresh(self) -> bool:
+        """Read-only view: pick up another process's appends and close."""
+        if self._s.writable:
+            return False
+        return await asyncio.to_thread(self._s.refresh)
+
     async def wait(self, offset: int) -> bool:
         """Wait until a record past `offset` exists, woken by the append itself
         (no polling). False once the stream is closed with nothing past `offset`.
 
-        Wakes for appends made in this process (any thread); another process's
-        writes are not visible here (see Concurrency).
+        Wakes for appends made in this process (any thread). A read-only view
+        polls the log every POLL_INTERVAL seconds for the writer process's appends.
         """
+        if not self._s.writable:
+            while self._s.next_offset <= offset:
+                if self._s.closed:
+                    return False
+                if not await self.refresh():
+                    await asyncio.sleep(POLL_INTERVAL)
+            return True
         sub = self._hub.join()  # stale forever: only its wake-ups are used
         try:
             while self._s.next_offset <= offset:
@@ -166,8 +179,16 @@ class AsyncDurableStream:
         appended. Live records are handed over by the append itself (no polling,
         no disk read); only the replay, and a subscriber that falls far behind,
         read from disk. Ends once the stream is closed and drained.
+
+        A read-only view polls the log every POLL_INTERVAL seconds instead.
         """
         pos = max(offset, 0)
+        if not self._s.writable:
+            while await self.wait(pos):
+                for record in await self.read(pos):
+                    pos += 1
+                    yield record
+            return
         sub = self._hub.join()  # before the first read: no append can slip between
         try:
             while True:

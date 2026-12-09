@@ -27,13 +27,16 @@ writer. Any other process (or a second `Store` in the same process) that opens t
 stream gets a read-only view:
 
 - `stream.writable` is `False`;
-- `read` and `subscribe` work, on the snapshot: `subscribe` replays it and then
-  waits for appends that never come, since only the writer's appends wake it;
+- `read`, `wait` and `subscribe` work, and follow the writer: `subscribe` and
+  `wait` poll the log every 50 ms for its appends and its close;
 - `append`, `close` and `store.delete` raise `StreamLocked`;
 - the log file is never modified, so a writer mid-append is never disturbed.
 
-A read-only view is a snapshot of the log at open time; open it again from a new
-`Store` to pick up new records. The lock belongs to the writer's open file, so it
+Between polls a read-only view is a snapshot; `refresh()` picks up new records and
+a close at once. It only reads the bytes past what it has already seen, so
+following a long log stays cheap. One process generating while any number of
+others tail (web workers serving a resume, say) works this way, as long as they
+share the disk. The lock belongs to the writer's open file, so it
 is released when the writer closes its store or exits, including a crash. The next
 process to open the stream then becomes the writer and repairs a torn tail.
 
