@@ -8,6 +8,12 @@ import time
 import pytest
 
 from durastream import AsyncStore, Store
+from durastream.stream import fcntl
+
+# Without flock (Windows) every handle is a writer, so nothing is read-only to follow.
+pytestmark = pytest.mark.skipif(
+    fcntl is None, reason="needs flock: one writer per stream"
+)
 
 SPAWN = multiprocessing.get_context("spawn")
 COUNT = 200
