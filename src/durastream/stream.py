@@ -2,6 +2,7 @@ import errno
 import itertools
 import os
 import threading
+import time
 import traceback
 import zlib
 from collections.abc import Callable, Sequence
@@ -20,6 +21,9 @@ __all__ = ["DurableStream", "StreamClosed"]
 # fdatasync skips the inode-metadata sync; safe for append and faster.
 # Availability: Unix, not macOS, not iOS.
 _fsync = getattr(os, "fdatasync", os.fsync)
+
+# How often a read-only view checks the log for another process's appends.
+POLL_INTERVAL = 0.05
 
 # flock unavailable on this file system (e.g. some NFS setups)
 _LOCK_UNSUPPORTED = {errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS}
@@ -41,12 +45,16 @@ def _try_lock(f: BinaryIO) -> bool:
     return True
 
 
-def _scan(path: str, size: int) -> list[int]:
-    """Offsets of every intact frame, read sequentially (no mmap: a concurrent
-    truncate by another process must not SIGBUS us)."""
-    index = [0]
-    pos = 0
-    with open(path, "rb", buffering=1 << 20) as r:
+def _scan(file: str | int, size: int, start: int = 0) -> list[int]:
+    """Offsets of every intact frame from byte `start`, read sequentially (no mmap:
+    a concurrent truncate by another process must not SIGBUS us). `file` is a
+    path, or an fd of our own (still readable after another process unlinks it)."""
+    index = [start]
+    pos = start
+    if isinstance(file, int):
+        file = os.dup(file)  # its own handle: closing it leaves ours open
+    with open(file, "rb", buffering=1 << 20) as r:
+        r.seek(start)
         while pos + HEADER_SIZE <= size:
             header = r.read(HEADER_SIZE)
             if len(header) < HEADER_SIZE:
@@ -130,6 +138,40 @@ class DurableStream:
     def writable(self) -> bool:
         """True when this handle holds the log's lock in this process (can append)."""
         return self._owner and self._pid == os.getpid()
+
+    def refresh(self) -> bool:
+        """Read-only view: pick up the records and the close another process made
+        since the last look. True if anything changed. A no-op on the writer.
+
+        Only scans the bytes past the known end, and reads `closed` from the
+        metadata (a missing row means deleted, so closed too).
+        """
+        if self.writable:
+            return False
+        start = self.next_offset
+        with self._cond:
+            if self._file is None:
+                return False
+            closed = self._closed
+            if not closed:
+                rows = self._meta.execute(
+                    "SELECT closed FROM streams WHERE name=?", (self.name,)
+                )
+                closed = not rows or bool(rows[0][0])
+            # Scan after reading `closed`: the writer persists it after its last
+            # fsync, so a stream seen closed is complete once this scan is done.
+            fd = self._file.fileno()
+            end = self._index[-1]
+            size = os.fstat(fd).st_size
+            grown = _scan(fd, size, end)[1:] if size > end else []
+            self._index.extend(grown)
+            changed = bool(grown) or closed != self._closed
+            self._closed = closed
+            if changed:
+                self._cond.notify_all()
+        if changed:
+            self._notify(start, [])  # wake async waiters; they read from disk
+        return changed
 
     def add_listener(self, callback: Callable[[int, list[bytes]], object]) -> int:
         """Call `callback(start, records)` after every change.
@@ -242,10 +284,15 @@ class DurableStream:
         return records
 
     def subscribe(self, offset: int = 0):
-        """Tail -f: yield records from `offset`, then block for new ones (in-process only).
+        """Tail -f: yield records from `offset`, then block for new ones.
 
+        Woken by appends in this process. A read-only view polls the log every
+        POLL_INTERVAL seconds for the writer process's appends instead.
         Ends when the stream is closed (or deleted) and drained.
         """
+        if not self.writable:
+            yield from self._poll(offset)
+            return
         while True:
             batch = self.read(offset)
             yield from batch
@@ -255,6 +302,16 @@ class DurableStream:
                     self._cond.wait()
                 if self._closed and self.next_offset <= offset:
                     return
+
+    def _poll(self, offset: int):
+        while True:
+            batch = self.read(offset)
+            yield from batch
+            offset += len(batch)
+            if self._closed and self.next_offset <= offset:
+                return
+            if not batch and not self.refresh():
+                time.sleep(POLL_INTERVAL)
 
     def close(self) -> None:
         """Mark the stream closed (persisted). Reads still work."""

@@ -208,10 +208,11 @@ Across **separate processes** the rule is **one writer per stream**, and it is
 enforced: the first process to open a stream takes an OS file lock (`flock`) on its
 log. Other processes get a read-only view (`stream.writable` is `False`): reads
 work, `append`/`close`/`delete` raise `StreamLocked`, and they never touch the
-file. A read-only view is a snapshot: `subscribe` on it replays what was there
-at open and then waits for appends that never come. Open it again from a new
-`Store` to see new records. The lock is released when the writer closes the store or exits (even on a
-crash). A forked child never writes through its parent's streams; open stores after
+file. A read-only view follows the writer: `subscribe` and `wait` on it poll the
+log every 50 ms for the writer's appends and its close, and
+`refresh()` does one such look by hand. So one process can generate while any
+number of others tail, as long as they share the disk. The lock is released when the writer closes the
+store or exits (even on a crash). A forked child never writes through its parent's streams; open stores after
 forking. On Windows there is no `flock`, so the rule is not enforced there.
 
 ## Develop

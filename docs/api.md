@@ -35,7 +35,8 @@ One append only stream. Get one from `Store.create` or `Store.open`.
 | `append(payload) -> int` | Frame and fsync one record. Returns the new `next_offset`. Raises `StreamClosed` if closed, `StreamLocked` if read-only. |
 | `append_many(payloads) -> int` | Frame and fsync a batch in one flush. Returns the new `next_offset`. |
 | `read(offset=0, end=None) -> list[bytes]` | Record payloads for the half open range `[offset, end)`. Raises `CorruptStream` if bytes on disk fail their checksum. |
-| `subscribe(offset=0)` | Iterator: yield records from `offset`, then block for new ones appended in this process. Ends once the stream is closed or deleted and drained. On a read-only view it replays the snapshot, then waits. |
+| `subscribe(offset=0)` | Iterator: yield records from `offset`, then block for new ones appended in this process. Ends once the stream is closed or deleted and drained. On a read-only view it polls every 50 ms for the writer process's appends. |
+| `refresh() -> bool` | Read-only view: pick up the records and the close another process made since the last look. `True` if anything changed. A no-op on the writer. |
 | `close()` | Mark the stream closed (persisted). Reads still work. Raises `StreamLocked` if read-only. |
 | `next_offset` | Record count and the position the next append lands at. |
 | `closed` | Whether the stream is closed, deleted, or disabled after a failed write. |
@@ -81,12 +82,14 @@ async for record in stream.subscribe(0):  # replay, then pushed tail
 `subscribe` and `wait(offset)` are push based: an append wakes them directly
 (through a change listener, from whichever thread appended), so latency is about
 a millisecond and no worker thread is parked. Only appends made in this process
-wake them; a read-only view of another process's stream never changes.
+wake them; on a read-only view of another process's stream they poll every
+50 ms instead.
 
 | Member | Description |
 |---|---|
 | `await wait(offset) -> bool` | Wait until a record past `offset` exists. `False` once the stream is closed (or deleted) with nothing past `offset`. |
 | `subscribe(offset=0)` | Async iterator: replay from `offset`, then each new record as it is appended. Ends once closed and drained. |
+| `await refresh() -> bool` | Like the sync `refresh`, off the event loop. |
 | `await read(offset=0, end=None)` | Like the sync `read`; returns `[]` without a thread hop when there is nothing new. |
 
 `subscribe` scales to many clients per stream: all subscribers of a stream (on
